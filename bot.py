@@ -3,6 +3,7 @@ from datetime import date, datetime, timedelta, timezone
 from urllib.parse import quote
 
 from aiohttp import web, ClientSession, ClientTimeout
+from dotenv import load_dotenv
 from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter, TelegramBadRequest
 from aiogram.filters import Command, CommandStart, CommandObject
@@ -12,16 +13,21 @@ from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_applicati
 
 import core, db
 
+load_dotenv()
+
 TOKEN = os.environ["BOT_TOKEN"]
 ADMIN = int(os.environ["ADMIN_ID"])
-BASE = os.environ["RENDER_EXTERNAL_URL"].rstrip("/")
-SECRET = os.environ["WEBHOOK_SECRET"]
+PORT = int(os.environ.get("PORT", 10000))
+PUBLIC = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")  # bo'sh = kompyuter
+BASE = PUBLIC or f"http://localhost:{PORT}"
+SECRET = os.environ["WEBHOOK_SECRET"] if PUBLIC else None
 API_KEY = os.environ.get("FOOTBALL_KEY")
 
 bot, dp = Bot(TOKEN), Dispatcher()
 pool = None
 CACHE, CLUBSET, SENT = [], set(), set()   # baza uxlashi uchun xotirada nusxa
 draft = {}
+OPEN = timedelta(hours=24)  # tahmin shuncha oldin ochiladi
 
 MENU = ReplyKeyboardMarkup(resize_keyboard=True, keyboard=[
     [KeyboardButton(text="⚽ O'yinlar"), KeyboardButton(text="🏆 Reyting")],
@@ -117,15 +123,16 @@ def title(m):
     return f"⚽ {m['home']} – {m['away']}\n🕒 {when(m['kickoff'])}"
 
 async def show_matches(uid):
-    open_days = {d: [m for m in v if m["kickoff"] > now() and m["status"] == "open"]
-                 for d, v in days().items()}
-    open_days = {d: v for d, v in open_days.items() if v}
-    if not open_days:
-        return await send(uid, "Hozircha ochiq o'yin yo'q. Keyinroq kiring.")
-    limit = core.day_of(now()) + timedelta(days=1)
-    chosen = [d for d in open_days if d <= limit] or [min(open_days)]
+    future = [m for v in days().values() for m in v
+              if m["kickoff"] > now() and m["status"] == "open"]
+    ready = [m for m in future if m["kickoff"] - now() <= OPEN]
+    if not ready:
+        if not future:
+            return await send(uid, "Hozircha o'yin yo'q. Keyinroq kiring.")
+        first = min(m["kickoff"] for m in future)
+        return await send(uid, f"Keyingi tahmin {when(first - OPEN)} da ochiladi.")
     mine = {r["match_id"]: r for r in await pool.fetch("SELECT * FROM preds WHERE user_id=$1", uid)}
-    for m in (m for d in chosen for m in open_days[d]):
+    for m in sorted(ready, key=lambda m: m["kickoff"]):
         p = mine.get(m["id"])
         if p:
             await send(uid, f"{title(m)}\n✅ Tahmin: {p['h']}:{p['a']}", reply_markup=Kb(
@@ -154,6 +161,8 @@ async def pick(cb: CallbackQuery):
     m = next((x for x in CACHE if x["id"] == int(mid)), None)
     if not m or m["kickoff"] <= now() or m["status"] != "open" or m["hidden"]:
         return await cb.answer("Bu o'yin yopilgan.", show_alert=True)
+    if m["kickoff"] - now() > OPEN:
+        return await cb.answer("Tahmin o'yinga 24 soat qolganda ochiladi.", show_alert=True)
     await touch(cb.from_user)
     if kind == "e":
         text, kb = f"{title(m)}\n{m['home']} nechta gol uradi?", score_kb(f"h:{mid}")
@@ -373,11 +382,12 @@ async def once(key):
 async def tick():
     t = now().astimezone(core.TZ)
     today, all_days = core.day_of(t), days()
-    tomorrow = today + timedelta(days=1)
-    if 20 <= t.hour < 23 and all_days.get(tomorrow) and await once(f"open:{tomorrow}"):
+    soon = any(timedelta() < m["kickoff"] - t <= OPEN and m["status"] == "open"
+               for v in all_days.values() for m in v)
+    if 20 <= t.hour < 23 and soon and await once(f"open:{today}"):
         ids = [r["id"] for r in await pool.fetch(
             "SELECT id FROM users WHERE remind AND NOT blocked")]
-        await broadcast("Ertangi o'yinlar ochiq! «⚽ O'yinlar» tugmasini bosing.", ids)
+        await broadcast("Yangi o'yinlar ochiq! «⚽ O'yinlar» tugmasini bosing.", ids)
     for d, ms in all_days.items():
         future = [m for m in ms if m["kickoff"] > t and m["status"] == "open"]
         if (future and timedelta() < ms[0]["kickoff"] - t <= timedelta(hours=1)
@@ -444,7 +454,11 @@ async def startup(app):
     pool = await db.connect(os.environ["DATABASE_URL"])
     SENT.update(r["key"] for r in await pool.fetch("SELECT key FROM sent"))
     await reload()
-    await bot.set_webhook(f"{BASE}/webhook", secret_token=SECRET)
+    if PUBLIC:
+        await bot.set_webhook(f"{BASE}/webhook", secret_token=SECRET)
+    else:
+        await bot.delete_webhook()
+        app["polling"] = asyncio.create_task(dp.start_polling(bot, handle_signals=False))
     app["tasks"] = [asyncio.create_task(every(1800, sync)), asyncio.create_task(every(60, tick))]
 
 def main():
@@ -452,10 +466,11 @@ def main():
     app = web.Application()
     app.router.add_get("/", lambda r: web.Response(text="ok"))  # bazaga tegmaydi
     app.router.add_get(r"/r/{id:\d{1,9}}", redirect)
-    SimpleRequestHandler(dp, bot, secret_token=SECRET).register(app, path="/webhook")
-    setup_application(app, dp, bot=bot)
+    if PUBLIC:
+        SimpleRequestHandler(dp, bot, secret_token=SECRET).register(app, path="/webhook")
+        setup_application(app, dp, bot=bot)
     app.on_startup.append(startup)
-    web.run_app(app, host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
+    web.run_app(app, host="0.0.0.0" if PUBLIC else "127.0.0.1", port=PORT)
 
 if __name__ == "__main__":
     main()
