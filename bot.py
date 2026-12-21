@@ -74,7 +74,7 @@ async def sync():
         sc = x["score"]
         res = sc.get("regularTime") or sc["fullTime"]  # qo'shimcha taym hisoblanmaydi
         st = x["status"]
-        status = ("done" if st == "FINISHED" and res["home"] is not None else
+        status = ("done" if st in ("FINISHED", "AWARDED") and res["home"] is not None else
                   "void" if st in ("POSTPONED", "CANCELLED", "SUSPENDED") else "open")
         mid = await pool.fetchval("""INSERT INTO matches(api_id,comp,home,away,kickoff,status,h,a)
           VALUES($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(api_id) DO UPDATE SET
@@ -149,6 +149,12 @@ def card(ms, i, mine, score=None):
         nav.append(btn("➡️", f"o:{ms[i + 1]['id']}"))
     return text, Kb(inline_keyboard=rows + [nav])
 
+def locked_lines(mine):
+    """Boshlangan, hali natijasi chiqmagan o'yinlardagi tahminlar."""
+    return [f"🔒 {m['home']}  {mine[m['id']]['h']}:{mine[m['id']]['a']}  {m['away']}"
+            for m in sorted(CACHE, key=lambda m: m["kickoff"])
+            if m["id"] in mine and m["status"] == "open" and m["kickoff"] <= now()]
+
 def summary(ms, mine):
     lines = []
     for m in ms:
@@ -156,19 +162,35 @@ def summary(ms, mine):
         score = f"{p['h']}:{p['a']}" if p else "—"
         lines.append(f"{m['home']}  {score}  {m['away']}")
     kb = Kb(inline_keyboard=[[Btn(text="✏️ O'zgartirish", callback_data=f"o:{ms[0]['id']}")]])
-    return "📋 Tahminlaringiz:\n\n" + "\n".join(lines), kb
+    return "📋 Tahminlaringiz:\n\n" + "\n".join(lines + locked_lines(mine)), kb
+
+def nothing_open(mine):
+    future = sorted((m for v in days().values() for m in v
+                     if m["kickoff"] > now() and m["status"] == "open"),
+                    key=lambda m: m["kickoff"])
+    parts = []
+    locked = locked_lines(mine)
+    if locked:
+        parts.append("Natija kutilmoqda:\n" + "\n".join(locked))
+    if future:
+        parts.append("Hozir ochiq o'yin yo'q. Tahmin o'yinga 24 soat qolganda ochiladi.\n\n"
+                     "Keyingi o'yinlar:\n" + "\n".join(
+                     f"• {m['home']} – {m['away']}\n   🕒 {when(m['kickoff'])}, "
+                     f"ochiladi: {when(m['kickoff'] - OPEN)}" for m in future[:5]))
+    else:
+        parts.append("Hozircha rejalashtirilgan o'yin yo'q. Keyinroq kiring.")
+    return "\n\n".join(parts)
+
+def view(ms, mine, after=0):
+    """Tahmin qilinmagan keyingi o'yin, bo'lmasa xulosa yoki jadval."""
+    if not ms:
+        return nothing_open(mine), None
+    order = list(range(after, len(ms))) + list(range(min(after, len(ms))))
+    i = next((i for i in order if ms[i]["id"] not in mine), None)
+    return summary(ms, mine) if i is None else card(ms, i, mine)
 
 async def show_matches(uid):
-    ms = ready_matches()
-    if not ms:
-        future = [m["kickoff"] for v in days().values() for m in v
-                  if m["kickoff"] > now() and m["status"] == "open"]
-        if not future:
-            return await send(uid, "Hozircha o'yin yo'q. Keyinroq kiring.")
-        return await send(uid, f"Keyingi tahmin {when(min(future) - OPEN)} da ochiladi.")
-    mine = await my_preds(uid)
-    i = next((i for i, m in enumerate(ms) if m["id"] not in mine), None)
-    text, kb = summary(ms, mine) if i is None else card(ms, i, mine)
+    text, kb = view(ready_matches(), await my_preds(uid))
     await send(uid, text, reply_markup=kb)
 
 @dp.message(CommandStart(), F.chat.type == "private")
@@ -195,7 +217,12 @@ async def pick(cb: CallbackQuery):
     ms = ready_matches()
     i = next((i for i, m in enumerate(ms) if m["id"] == int(mid)), None)
     if i is None:
-        return await cb.answer("Bu o'yin yopilgan. «⚽ O'yinlar» ni qayta bosing.", show_alert=True)
+        text, kb = view(ms, await my_preds(cb.from_user.id))
+        try:
+            await cb.message.edit_text(text, reply_markup=kb)
+        except TelegramBadRequest:
+            pass
+        return await cb.answer("Bu o'yin yopilgan.", show_alert=True)
     uid, note = cb.from_user.id, None
     await touch(cb.from_user)
     score = tuple(min(int(n), 15) for n in nums) if nums else None
@@ -205,7 +232,7 @@ async def pick(cb: CallbackQuery):
         note = f"Saqlandi: {score[0]}:{score[1]}"
     mine = await my_preds(uid)
     if kind == "s":
-        text, kb = card(ms, i + 1, mine) if i + 1 < len(ms) else summary(ms, mine)
+        text, kb = view(ms, mine, i + 1)
     else:
         text, kb = card(ms, i, mine, score)
     try:
@@ -402,6 +429,11 @@ async def backup(msg: Message = None):
             for t in ("users", "matches", "preds", "clubs", "sent", "ads")}
     raw = gzip.compress(json.dumps(data, default=str, ensure_ascii=False).encode())
     await bot.send_document(ADMIN, BufferedInputFile(raw, f"zaxira-{date.today()}.json.gz"))
+
+@dp.message(F.chat.type == "private")
+async def fallback(msg: Message):
+    await touch(msg.from_user)
+    await msg.answer("Pastdagi tugmalardan birini tanlang.", reply_markup=MENU)
 
 # ---------- rejalashtiruvchi ----------
 async def once(key):
