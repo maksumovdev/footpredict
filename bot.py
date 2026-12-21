@@ -115,31 +115,61 @@ async def touch(u, ref=None):
       u.id, u.full_name[:30], ref if ref != u.id else None)
 
 # ---------- o'yin ----------
-def score_kb(prefix):
-    b = [Btn(text=str(i), callback_data=f"{prefix}:{i}") for i in range(8)]
-    return Kb(inline_keyboard=[b[:4], b[4:]])
-
 def title(m):
     return f"⚽ {m['home']} – {m['away']}\n🕒 {when(m['kickoff'])}"
 
+def ready_matches():
+    return sorted((m for v in days().values() for m in v if m["status"] == "open"
+                   and timedelta() < m["kickoff"] - now() <= OPEN),
+                  key=lambda m: (m["kickoff"], m["id"]))
+
+async def my_preds(uid):
+    return {r["match_id"]: r for r in
+            await pool.fetch("SELECT * FROM preds WHERE user_id=$1", uid)}
+
+def card(ms, i, mine, score=None):
+    """Bitta o'yin: ➖/➕, tayyor hisoblar, oldingi/keyingi."""
+    m, p = ms[i], mine.get(ms[i]["id"])
+    h, a = score or ((p["h"], p["a"]) if p else (0, 0))
+    mid = m["id"]
+    btn = lambda t, d: Btn(text=t, callback_data=d)
+    text = (f"⚽ {i + 1}/{len(ms)} · {when(m['kickoff'])}\n"
+            f"{m['home']}  {h} : {a}  {m['away']}\n"
+            + (f"✅ Saqlangan: {p['h']}:{p['a']}" if p else "Hali saqlanmagan"))
+    rows = [[btn("➖", f"v:{mid}:{max(h - 1, 0)}:{a}"), btn(f"{m['home'][:18]}: {h}", "noop"),
+             btn("➕", f"v:{mid}:{min(h + 1, 15)}:{a}")],
+            [btn("➖", f"v:{mid}:{h}:{max(a - 1, 0)}"), btn(f"{m['away'][:18]}: {a}", "noop"),
+             btn("➕", f"v:{mid}:{h}:{min(a + 1, 15)}")],
+            [btn(f"{x}:{y}", f"s:{mid}:{x}:{y}")
+             for x, y in ((1, 0), (2, 1), (1, 1), (0, 1), (1, 2))]]
+    nav = [btn("✅ Saqlash", f"s:{mid}:{h}:{a}")]
+    if i > 0:
+        nav.insert(0, btn("⬅️", f"o:{ms[i - 1]['id']}"))
+    if i < len(ms) - 1:
+        nav.append(btn("➡️", f"o:{ms[i + 1]['id']}"))
+    return text, Kb(inline_keyboard=rows + [nav])
+
+def summary(ms, mine):
+    lines = []
+    for m in ms:
+        p = mine.get(m["id"])
+        score = f"{p['h']}:{p['a']}" if p else "—"
+        lines.append(f"{m['home']}  {score}  {m['away']}")
+    kb = Kb(inline_keyboard=[[Btn(text="✏️ O'zgartirish", callback_data=f"o:{ms[0]['id']}")]])
+    return "📋 Tahminlaringiz:\n\n" + "\n".join(lines), kb
+
 async def show_matches(uid):
-    future = [m for v in days().values() for m in v
-              if m["kickoff"] > now() and m["status"] == "open"]
-    ready = [m for m in future if m["kickoff"] - now() <= OPEN]
-    if not ready:
+    ms = ready_matches()
+    if not ms:
+        future = [m["kickoff"] for v in days().values() for m in v
+                  if m["kickoff"] > now() and m["status"] == "open"]
         if not future:
             return await send(uid, "Hozircha o'yin yo'q. Keyinroq kiring.")
-        first = min(m["kickoff"] for m in future)
-        return await send(uid, f"Keyingi tahmin {when(first - OPEN)} da ochiladi.")
-    mine = {r["match_id"]: r for r in await pool.fetch("SELECT * FROM preds WHERE user_id=$1", uid)}
-    for m in sorted(ready, key=lambda m: m["kickoff"]):
-        p = mine.get(m["id"])
-        if p:
-            await send(uid, f"{title(m)}\n✅ Tahmin: {p['h']}:{p['a']}", reply_markup=Kb(
-                inline_keyboard=[[Btn(text="O'zgartirish", callback_data=f"e:{m['id']}")]]))
-        else:
-            await send(uid, f"{title(m)}\n{m['home']} nechta gol uradi?",
-                       reply_markup=score_kb(f"h:{m['id']}"))
+        return await send(uid, f"Keyingi tahmin {when(min(future) - OPEN)} da ochiladi.")
+    mine = await my_preds(uid)
+    i = next((i for i, m in enumerate(ms) if m["id"] not in mine), None)
+    text, kb = summary(ms, mine) if i is None else card(ms, i, mine)
+    await send(uid, text, reply_markup=kb)
 
 @dp.message(CommandStart(), F.chat.type == "private")
 async def start(msg: Message, command: CommandObject):
@@ -155,31 +185,34 @@ async def games(msg: Message):
     await touch(msg.from_user)
     await show_matches(msg.from_user.id)
 
-@dp.callback_query(F.data.regexp(r"^[eha]:\d+(:\d)*$"))
+@dp.callback_query(F.data == "noop")
+async def noop(cb: CallbackQuery):
+    await cb.answer()
+
+@dp.callback_query(F.data.regexp(r"^(o:\d+|[vs]:\d+:\d{1,2}:\d{1,2})$"))
 async def pick(cb: CallbackQuery):
     kind, mid, *nums = cb.data.split(":")
-    m = next((x for x in CACHE if x["id"] == int(mid)), None)
-    if not m or m["kickoff"] <= now() or m["status"] != "open" or m["hidden"]:
-        return await cb.answer("Bu o'yin yopilgan.", show_alert=True)
-    if m["kickoff"] - now() > OPEN:
-        return await cb.answer("Tahmin o'yinga 24 soat qolganda ochiladi.", show_alert=True)
+    ms = ready_matches()
+    i = next((i for i, m in enumerate(ms) if m["id"] == int(mid)), None)
+    if i is None:
+        return await cb.answer("Bu o'yin yopilgan. «⚽ O'yinlar» ni qayta bosing.", show_alert=True)
+    uid, note = cb.from_user.id, None
     await touch(cb.from_user)
-    if kind == "e":
-        text, kb = f"{title(m)}\n{m['home']} nechta gol uradi?", score_kb(f"h:{mid}")
-    elif kind == "h":
-        text = f"{title(m)}\n{m['home']}: {nums[0]}. {m['away']} nechta?"
-        kb = score_kb(f"a:{mid}:{nums[0]}")
-    else:
-        h, a = map(int, nums)
+    score = tuple(min(int(n), 15) for n in nums) if nums else None
+    if kind == "s":
         await pool.execute("""INSERT INTO preds(user_id,match_id,h,a) VALUES($1,$2,$3,$4)
-          ON CONFLICT(user_id,match_id) DO UPDATE SET h=$3,a=$4""", cb.from_user.id, int(mid), h, a)
-        text = f"{title(m)}\n✅ Tahmin: {h}:{a}"
-        kb = Kb(inline_keyboard=[[Btn(text="O'zgartirish", callback_data=f"e:{mid}")]])
+          ON CONFLICT(user_id,match_id) DO UPDATE SET h=$3,a=$4""", uid, int(mid), *score)
+        note = f"Saqlandi: {score[0]}:{score[1]}"
+    mine = await my_preds(uid)
+    if kind == "s":
+        text, kb = card(ms, i + 1, mine) if i + 1 < len(ms) else summary(ms, mine)
+    else:
+        text, kb = card(ms, i, mine, score)
     try:
         await cb.message.edit_text(text, reply_markup=kb)
     except TelegramBadRequest:
         pass
-    await cb.answer()
+    await cb.answer(note)
 
 # ---------- reyting, profil ----------
 async def table(kind, uid):
