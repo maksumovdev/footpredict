@@ -135,7 +135,7 @@ def card(ms, i, mine, score=None):
     btn = lambda t, d: Btn(text=t, callback_data=d)
     text = (f"⚽ {i + 1}/{len(ms)} · {when(m['kickoff'])}\n"
             f"{m['home']}  {h} : {a}  {m['away']}\n"
-            + (f"✅ Saqlangan: {p['h']}:{p['a']}" if p else "Hali saqlanmagan"))
+            + (f"✅ Saqlangan: {p['h']}:{p['a']}" if p else "✍️ Hali saqlanmagan"))
     rows = [[btn("➖", f"v:{mid}:{max(h - 1, 0)}:{a}"), btn(f"{m['home'][:18]}: {h}", "noop"),
              btn("➕", f"v:{mid}:{min(h + 1, 15)}:{a}")],
             [btn("➖", f"v:{mid}:{h}:{max(a - 1, 0)}"), btn(f"{m['away'][:18]}: {a}", "noop"),
@@ -162,7 +162,7 @@ def summary(ms, mine):
         score = f"{p['h']}:{p['a']}" if p else "—"
         lines.append(f"{m['home']}  {score}  {m['away']}")
     kb = Kb(inline_keyboard=[[Btn(text="✏️ O'zgartirish", callback_data=f"o:{ms[0]['id']}")]])
-    return "📋 Tahminlaringiz:\n\n" + "\n".join(lines + locked_lines(mine)), kb
+    return "📋 Sizning tahminlaringiz\n\n" + "\n".join(lines + locked_lines(mine)), kb
 
 def nothing_open(mine):
     future = sorted((m for v in days().values() for m in v
@@ -171,14 +171,14 @@ def nothing_open(mine):
     parts = []
     locked = locked_lines(mine)
     if locked:
-        parts.append("Natija kutilmoqda:\n" + "\n".join(locked))
+        parts.append("⏱ Natija kutilmoqda\n" + "\n".join(locked))
     if future:
-        parts.append("Hozir ochiq o'yin yo'q. Tahmin o'yinga 24 soat qolganda ochiladi.\n\n"
-                     "Keyingi o'yinlar:\n" + "\n".join(
+        parts.append("😌 Hozir ochiq o'yin yo'q.\nTahmin o'yinga 24 soat qolganda ochiladi.\n\n"
+                     "📅 Keyingi o'yinlar\n" + "\n".join(
                      f"• {m['home']} – {m['away']}\n   🕒 {when(m['kickoff'])}, "
                      f"ochiladi: {when(m['kickoff'] - OPEN)}" for m in future[:5]))
     else:
-        parts.append("Hozircha rejalashtirilgan o'yin yo'q. Keyinroq kiring.")
+        parts.append("😴 Hozircha rejalashtirilgan o'yin yo'q. Keyinroq kiring.")
     return "\n\n".join(parts)
 
 def view(ms, mine, after=0):
@@ -198,8 +198,10 @@ async def start(msg: Message, command: CommandObject):
     a = command.args or ""
     ref = int(a[4:]) if a.startswith("ref_") and a[4:].isdigit() else None
     await touch(msg.from_user, ref)
-    await msg.answer("Hisobni toping va ball yig'ing! Aniq hisob 10, g'olib/durang 5, "
-                     "to'p farqi +3, har jamoa gollari +1. Pul tikilmaydi.", reply_markup=MENU)
+    await msg.answer("⚽ Xush kelibsiz!\n\nHisobni tahmin qiling, ball yig'ing va reytingda yuqoriga chiqing.\n\n"
+                     "📏 Ball qoidasi (ko'pi bilan 10):\n🎯 G'olib yoki durang: 5\n"
+                     "➗ To'plar farqi: +3\n🥅 Har bir jamoa gollari: +1\n\n"
+                     "⏳ Tahmin o'yinga 24 soat qolganda ochiladi.\n🆓 Pul tikilmaydi.", reply_markup=MENU)
     await show_matches(msg.from_user.id)
 
 @dp.message(F.text == "⚽ O'yinlar", F.chat.type == "private")
@@ -245,15 +247,17 @@ async def pick(cb: CallbackQuery):
 async def table(kind, uid):
     rows = await pool.fetch(db.RANK, *core.period(kind, now()), uid)
     head = "🏆 Haftalik reyting" if kind == "week" else "📅 Oylik reyting"
-    body = "\n".join(f"{r['place']}. {r['name']}{' ← siz' if r['user_id'] == uid else ''} — {r['pts']}"
-                     for r in rows) or "Hali natija yo'q."
+    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+    body = "\n".join(f"{medals.get(r['place'], str(r['place']) + '.')} {r['name']}"
+                     f"{' 👈 siz' if r['user_id'] == uid else ''} — {r['pts']} ball"
+                     for r in rows) or "Hali natija yo'q. Birinchi bo'ling! 🚀"
     return f"{head}\n\n{body}", next((r for r in rows if r["user_id"] == uid), None)
 
 async def rank_view(kind, uid):
     text, me = await table(kind, uid)
     link = f"https://t.me/{(await bot.me()).username}?start=ref_{uid}"
     share = (f"Men {me['pts']} ball bilan {me['place']}-o'rindaman. Mendan o'ta olasanmi?"
-             if me else "Futbol hisobini topamizmi?")
+             if me else "⚽ Futbol hisobini tahmin qilamizmi?")
     other = ("month", "Oylik") if kind == "week" else ("week", "Haftalik")
     kb = Kb(inline_keyboard=[[Btn(text=other[1], callback_data=f"r:{other[0]}")],
         [Btn(text="📤 Ulashish", url=f"https://t.me/share/url?url={quote(link)}&text={quote(share)}")]])
@@ -287,9 +291,10 @@ async def profile(msg: Message):
         elif d < core.day_of(now()):
             break
     invited = await pool.fetchval("SELECT count(*) FROM users WHERE ref=$1", uid)
-    await msg.answer(f"Jami ball: {s['pts']}\nAniq hisoblar: {s['exact']}\n"
-        f"Eng yaxshi haftalik o'rin: {u['best'] or '—'}\nSeriya: {streak} kun\n"
-        f"Hafta bashoratchisi: {u['titles']} marta\nTaklif qilganlar: {invited}"
+    await msg.answer(f"👤 {u['name']}\n\n"
+        f"⭐ Jami ball: {s['pts']}\n🎯 Aniq hisoblar: {s['exact']}\n"
+        f"🏅 Eng yaxshi haftalik o'rin: {u['best'] or '—'}\n🔥 Seriya: {streak} kun\n"
+        f"🧠 Hafta eksperti: {u['titles']} marta\n🤝 Taklif qilganlar: {invited}"
         + ("  🎖" if invited >= 5 else ""))
 
 @dp.message(F.text == "🔔 Eslatma", F.chat.type == "private")
@@ -297,7 +302,7 @@ async def toggle(msg: Message):
     await touch(msg.from_user)
     on = await pool.fetchval("UPDATE users SET remind=NOT remind WHERE id=$1 RETURNING remind",
                              msg.from_user.id)
-    await msg.answer("Eslatmalar yoqildi." if on else "Eslatmalar o'chirildi.")
+    await msg.answer("🔔 Eslatmalar yoqildi." if on else "🔕 Eslatmalar o'chirildi.")
 
 # ---------- admin ----------
 admin = F.from_user.id == ADMIN
@@ -433,7 +438,7 @@ async def backup(msg: Message = None):
 @dp.message(F.chat.type == "private")
 async def fallback(msg: Message):
     await touch(msg.from_user)
-    await msg.answer("Pastdagi tugmalardan birini tanlang.", reply_markup=MENU)
+    await msg.answer("👇 Pastdagi tugmalardan birini tanlang.", reply_markup=MENU)
 
 # ---------- rejalashtiruvchi ----------
 async def once(key):
@@ -452,7 +457,7 @@ async def tick():
     if 20 <= t.hour < 23 and soon and await once(f"open:{today}"):
         ids = [r["id"] for r in await pool.fetch(
             "SELECT id FROM users WHERE remind AND NOT blocked")]
-        await broadcast("Yangi o'yinlar ochiq! «⚽ O'yinlar» tugmasini bosing.", ids)
+        await broadcast("⚽ Yangi o'yinlar ochildi!\nTahminingizni qoldiring: «⚽ O'yinlar» 👇", ids)
     for d, ms in all_days.items():
         future = [m for m in ms if m["kickoff"] > t and m["status"] == "open"]
         if (future and timedelta() < ms[0]["kickoff"] - t <= timedelta(hours=1)
@@ -460,7 +465,7 @@ async def tick():
             ids = [r["id"] for r in await pool.fetch("""SELECT id FROM users u WHERE remind AND
               NOT blocked AND NOT EXISTS(SELECT 1 FROM preds p WHERE p.user_id=u.id
               AND p.match_id=ANY($1::int[]))""", [m["id"] for m in future])]
-            await broadcast("⏰ 1 soatdan kam qoldi, tahmin qiling!", ids)
+            await broadcast("⏰ O'yin boshlanishiga 1 soatdan kam qoldi!\nTahmin qilishga ulguring.", ids)
         finished = all(m["status"] != "open" for m in ms)
         if finished and today - timedelta(2) <= d <= today and await once(f"res:{d}"):
             rows = await pool.fetch("""SELECT p.user_id, m.home, m.away, m.h mh, m.a ma, p.h, p.a,
@@ -474,15 +479,15 @@ async def tick():
                 continue
             ad = await ad_line()
             for uid, rs in by_user.items():
-                lines = "\n".join(f"{r['home']} {r['mh']}:{r['ma']} {r['away']} — siz "
-                                  f"{r['h']}:{r['a']}, +{r['points']}" for r in rs)
+                lines = "\n".join(f"⚽ {r['home']} {r['mh']}:{r['ma']} {r['away']}\n"
+                                  f"     Tahminingiz {r['h']}:{r['a']} → +{r['points']} ball" for r in rs)
                 _, me = await table("week", uid)
                 place = ""
                 if me:
-                    place = f"\nHaftalik o'rningiz: {me['place']}"
+                    place = f"\n\n🏆 Haftalik o'rningiz: {me['place']}"
                     await pool.execute("UPDATE users SET best=LEAST(best,$2) WHERE id=$1",
                                        uid, me["place"])
-                await send(uid, f"Natijalar:\n{lines}{place}{ad}")
+                await send(uid, f"🏁 O'yin natijalari\n\n{lines}{place}{ad}")
                 await asyncio.sleep(0.05)
     # o'tgan hafta g'olibi (seshanbadan oldin barcha o'yin tugagach)
     start_, _ = core.period("week", t)
@@ -494,7 +499,7 @@ async def tick():
         if rows:
             await pool.execute("UPDATE users SET titles=titles+1 WHERE id=$1", rows[0]["user_id"])
             top = "\n".join(f"{r['place']}. {r['name']} — {r['pts']}" for r in rows[:3])
-            await broadcast(f"🏆 O'tgan hafta g'oliblari:\n{top}")
+            await broadcast(f"🧠 O'tgan hafta ekspertlari\n\n{top}\n\nYangi hafta boshlandi, omad! 🍀")
     if t.hour >= 4 and await once(f"backup:{t.date()}"):
         await backup()
 
